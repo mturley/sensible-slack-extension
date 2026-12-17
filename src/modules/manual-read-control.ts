@@ -9,7 +9,7 @@ let blockedCount = 0;
 let interceptListener: ((e: Event) => void) | null = null;
 let capturedToken: { token: string; url: string } | null = null;
 // Store the full blocked request params per thread (channel-threadTs -> params)
-const blockedRequests = new Map<string, { token: string; url: string; channel: string; thread_ts: string; ts: string }>();
+const blockedRequests = new Map<string, { token: string; url: string; channel: string; thread_ts: string; ts: string; read?: string }>();
 // Track threads that have been observed with unread messages, so we don't lose
 // track when the virtual list recycles the "New" divider element on scroll.
 const seenUnreadThreads = new Set<string>();
@@ -42,6 +42,7 @@ export function initManualReadControl() {
             channel: detail.channel,
             thread_ts: detail.thread_ts,
             ts: detail.ts,
+            read: detail.read,
           });
         }
       }
@@ -243,7 +244,7 @@ function injectMarkReadButtons() {
 
 function replayMarkAsRead(
   btn: HTMLButtonElement,
-  params: { token: string; url: string; channel: string; thread_ts: string; ts: string },
+  params: { token: string; url: string; channel: string; thread_ts: string; ts: string; read?: string },
 ): Promise<void> {
   return new Promise<{ ok: boolean; error?: string }>((resolve) => {
     const onResult = (evt: Event) => {

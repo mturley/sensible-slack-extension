@@ -3,6 +3,7 @@
 Slack's web client automatically marks threads as read when the user views them on the Threads page. There is no built-in way to prevent this. This document covers how Slack manages thread read state at the API level, and how the extension intercepts and controls it.
 
 Tested: May 2026 on app.slack.com (Red Hat Enterprise workspace).
+Re-verified: December 2026 — see [Slack-side changes](#slack-side-changes-december-2026).
 
 ## How Slack Marks Threads as Read
 
@@ -14,7 +15,7 @@ When Slack marks a thread as read, it sends:
 POST /api/subscriptions.thread.mark
 Content-Type: application/x-www-form-urlencoded
 
-token={api_token}&channel={channel_id}&thread_ts={thread_timestamp}&ts={latest_message_ts}&read=1
+token={api_token}&channel={channel_id}&thread_ts={thread_timestamp}&ts={latest_message_ts}&read=true
 ```
 
 Expected response:
@@ -31,7 +32,7 @@ Expected response:
 | `channel`   | Channel ID where the thread lives (e.g. `C05SMJ09DD2`) |
 | `thread_ts` | Timestamp of the thread root message (e.g. `1746622698.699349`) |
 | `ts`        | Timestamp of the latest message being marked as read |
-| `read`      | Always `1` for mark-as-read operations |
+| `read`      | `true` for mark-as-read (was `1` before ~Dec 2026); `false`/`0` marks unread |
 
 ### When Slack Fires This
 
@@ -118,7 +119,7 @@ XMLHttpRequest.prototype.send = function (body?) {
   if (
     url?.includes('/api/subscriptions.thread.mark') &&
     document.documentElement.hasAttribute('data-se-block-thread-marks') &&
-    isReadOne(body)
+    isMarkAsReadBody(body)
   ) {
     // Extract and forward params, then return fake success
   }
@@ -150,14 +151,15 @@ This works because:
 
 ### Body Format Handling
 
-The request body may come in several formats depending on how Slack constructs it. The `isReadOne` and `extractParams` helpers handle all of them:
+The request body may come in several formats depending on how Slack constructs it. The `isMarkAsReadBody` and `extractParams` helpers (in `src/shared/thread-mark.ts`) handle all of them:
 
 ```typescript
-function isReadOne(body): boolean {
-  if (typeof body === 'string') return new URLSearchParams(body).get('read') === '1';
-  if (body instanceof URLSearchParams) return body.get('read') === '1';
-  if (body instanceof FormData) return (body.get('read') as string) === '1';
-  return false;
+// src/shared/thread-mark.ts — accepts both '1' and 'true'
+const READ_TRUE = new Set(['1', 'true']);
+
+export function isMarkAsReadBody(body): boolean {
+  const flag = readFlag(body);           // string | URLSearchParams | FormData
+  return flag !== null && READ_TRUE.has(flag.toLowerCase());
 }
 ```
 
@@ -434,3 +436,66 @@ The MAIN world script and CONTENT world script can't share JavaScript variables 
 ### Why store params per-thread instead of globally?
 
 Each thread may have a different `ts` (latest message timestamp). Storing per-thread lets the user mark individual threads as read. A global "mark all as read" button could be built on top by iterating `blockedRequests.values()`.
+
+
+---
+
+## Slack-side changes (December 2026)
+
+Two Slack-side changes broke the extension between May and December 2026. Both were
+confirmed by instrumenting a live session (Playwright + CDP) rather than inferred.
+
+### 1. `read=1` became `read=true`
+
+Slack now sends the flag as the string `true`:
+
+```
+POST /api/subscriptions.thread.mark?_x_id=…&fp=20&_x_num_retries=0
+Content-Type: multipart/form-data
+
+token=xoxc-…  channel=C05SMJ09DD2  thread_ts=1797525217.188519
+ts=1797530079.062749  read=true
+_x_reason=marking-thread  _x_mode=online  _x_app_name=client  _x_sonic=true
+```
+
+The old check `body.get('read') === '1'` therefore returned `false`, the guard
+passed every request straight through, and **nothing was blocked**. Because the
+`se-thread-mark-intercepted` event never fired, `capturedToken` and
+`blockedRequests` also stayed empty — which is why the buttons reported
+**"No token yet"**.
+
+Note the body is still `FormData` and the transport is still `XMLHttpRequest`
+(via `SlackApiRequest._openAndSend` in `client-boot.*.min.js`), so only the flag
+comparison needed to change. The request also gained `_x_reason`, `_x_mode`,
+`_x_app_name` and `_x_sonic` fields, none of which the guard depends on.
+
+**Fix:** accept both `1` and `true`; keep rejecting `0`/`false` so mark-as-unread
+still works.
+
+### 2. Replays must go to the page's own origin, not the workspace host
+
+On Enterprise Grid the page is served from `app.slack.com`, but Slack posts
+`subscriptions.thread.mark` to the workspace host (`redhat.enterprise.slack.com`).
+Replaying that captured URL verbatim fails:
+
+```
+Access to XMLHttpRequest at 'https://redhat.enterprise.slack.com/api/subscriptions.thread.mark'
+from origin 'https://app.slack.com' has been blocked by CORS policy: The value of the
+'Access-Control-Allow-Origin' header in the response must not be the wildcard '*'
+when the request's credentials mode is 'include'.
+```
+
+That host answers with `Access-Control-Allow-Origin: *`, which the fetch spec
+forbids combining with `withCredentials = true`. The XHR `error` event fires and
+the button shows **"Failed: network_error"**. Dropping credentials is not an
+option either — the `xoxc-` token alone returns `{"ok":false,"error":"invalid_auth"}`
+without the session cookie.
+
+Posting the same credentialed request to `location.origin` works and routes to the
+same workspace. Verified with a real channel and a non-existent `thread_ts`:
+`app.slack.com` answered `message_not_found` (channel resolved) rather than
+`channel_not_found`. The `slack_route` query parameter is not required.
+
+**Fix:** `resolveMarkUrl()` keeps the captured path but always rewrites the origin
+to `location.origin`. This also repairs the background-script fallback, whose
+derived URL pointed at the workspace host too.
